@@ -22,6 +22,7 @@ interface PendingOrder {
   pct: number;
   t: number;
   reservedSpend: bigint;
+  sellQty: bigint;
 }
 
 interface AssetState {
@@ -90,28 +91,18 @@ function settlePending(state: AssetState, t: number, openBig: bigint, openNum: n
       }
     }
   } else if (pending.side === 'sell') {
-    if (state.qty > 0n && state.lastClose > 0n) {
-      let sellQty = state.qty;
-      if (pending.pct < 100) {
-        const e = totalHoldings();
-        const targetValue = (e * BigInt(pending.pct)) / 100n;
-        const computed = (targetValue * SCALE) / state.lastClose;
-        if (computed < sellQty) {
-          sellQty = computed;
-        }
-      }
-      if (sellQty > 0n) {
-        const gross = computeValue(sellQty, openBig);
-        const proceeds = (gross * FEE_NUM) / FEE_DEN;
-        state.qty -= sellQty;
-        btcBalance += proceeds;
-        filledTrades += 1;
-        if (state.qty === 0n) {
-          state.entryPrice = 0;
-          state.entryStep = 0;
-          state.lastExitStep = stepIndex;
-          state.peakSinceEntry = 0;
-        }
+    const sellQty = pending.sellQty < state.qty ? pending.sellQty : state.qty;
+    if (sellQty > 0n) {
+      const gross = computeValue(sellQty, openBig);
+      const proceeds = (gross * FEE_NUM) / FEE_DEN;
+      state.qty -= sellQty;
+      btcBalance += proceeds;
+      filledTrades += 1;
+      if (state.qty === 0n) {
+        state.entryPrice = 0;
+        state.entryStep = 0;
+        state.lastExitStep = stepIndex;
+        state.peakSinceEntry = 0;
       }
     }
   }
@@ -146,6 +137,18 @@ function pctReturn(candles: Candle[], lag: number): number {
   const base = candles[n - 1 - lag].close;
   if (base <= 0) return 0;
   return (candles[n - 1].close - base) / base;
+}
+
+function efficiencyRatio(candles: Candle[], lookback: number): number {
+  const n = candles.length;
+  if (n <= lookback) return 0;
+  const start = n - 1 - lookback;
+  const net = Math.abs(candles[n - 1].close - candles[start].close);
+  let path = 0;
+  for (let i = start + 1; i < n; i++) {
+    path += Math.abs(candles[i].close - candles[i - 1].close);
+  }
+  return path > 0 ? net / path : 0;
 }
 
 interface ParsedCandle {
@@ -218,15 +221,29 @@ function getOrCreateAsset(asset: string): AssetState {
   return state;
 }
 
-function shouldExitPosition(state: AssetState, closeNum: number, vol: number, ret12: number): boolean {
+function shouldExitPosition(
+  state: AssetState,
+  closeNum: number,
+  vol: number,
+  ret8: number,
+  ret12: number,
+): boolean {
   const heldSteps = stepIndex - state.entryStep;
   const hardStop = closeNum < state.entryPrice * 0.982;
-  const trailDist = Math.min(0.024, Math.max(0.012, 3.2 * vol));
+  const gainFromEntry = (state.peakSinceEntry - state.entryPrice) / state.entryPrice;
+
+  // Volatility-scaled trailing stop; tighten only after a large >4.5% run
+  const baseTrail = Math.min(0.026, Math.max(0.014, 3.4 * vol));
+  const trailDist = gainFromEntry > 0.045 ? Math.min(baseTrail, 0.016) : baseTrail;
   const trailingStop =
-    state.peakSinceEntry > state.entryPrice * 1.008 &&
+    gainFromEntry > 0.009 &&
     closeNum < state.peakSinceEntry * (1 - trailDist);
+
   const trendReversal =
-    heldSteps >= 6 && state.emaFast < state.emaSlow * 0.997 && ret12 < -0.008;
+    heldSteps >= 6 &&
+    state.emaFast < state.emaSlow * 0.997 &&
+    ret12 < -0.008 &&
+    ret8 < -0.004;
 
   return hardStop || trailingStop || trendReversal;
 }
@@ -234,19 +251,30 @@ function shouldExitPosition(state: AssetState, closeNum: number, vol: number, re
 function selectBuyPct(
   state: AssetState,
   vol: number,
+  er16: number,
   ret1: number,
   ret4: number,
   ret12: number,
   ret24: number,
+  currentDd: number,
 ): number {
-  const uptrend = state.emaFast > state.emaSlow * 1.002 && state.candles[state.candles.length - 1].close > state.emaFast;
+  const closeNum = state.candles[state.candles.length - 1].close;
+  const uptrend = state.emaFast > state.emaSlow * 1.002 && closeNum > state.emaFast;
   const strongMomentum = ret12 > 0.012 && ret24 > 0.014 && ret4 > 0.002;
   const notOverextended = ret1 < 0.015;
   const cooledDown = stepIndex - state.lastExitStep >= 4;
 
-  if (cooledDown && uptrend && strongMomentum && notOverextended) {
-    // Size 25-35% based on inverse volatility
-    return vol < 0.004 ? 35 : vol < 0.006 ? 30 : 25;
+  const minEr = currentDd > 0.035 ? 0.45 : currentDd > 0.022 ? 0.32 : 0.24;
+  const cleanTrend = er16 >= minEr;
+  const recoveryOk = currentDd <= 0.035 || ret24 > 0.025;
+
+  if (cooledDown && uptrend && strongMomentum && notOverextended && cleanTrend && recoveryOk) {
+    if (currentDd > 0.035) return 20;
+    if (currentDd > 0.022) return 22;
+    // Scale 26-38% by inverse volatility and trend efficiency
+    let basePct = vol < 0.0038 ? 36 : vol < 0.0055 ? 31 : 26;
+    if (er16 >= 0.45 && ret24 > 0.025) basePct += 3;
+    return Math.min(39, basePct);
   }
   if (filledTrades === 0 && !hasPendingBuy() && (stepIndex >= 282 || (stepIndex >= 274 && ret4 > -0.005))) {
     // Guarantee at least 1 filled trade before window ends
@@ -290,25 +318,24 @@ function decide(line: string): object {
 
   const equity = totalHoldings();
   const vol = rollingVol(candles, 16);
+  const er16 = efficiencyRatio(candles, 16);
   const ret1 = pctReturn(candles, 1);
   const ret4 = pctReturn(candles, 4);
+  const ret8 = pctReturn(candles, 8);
   const ret12 = pctReturn(candles, 12);
   const ret24 = pctReturn(candles, 24);
 
   // Manage existing position
   if (state.qty > 0n) {
-    if (shouldExitPosition(state, closeNum, vol, ret12)) {
-      state.pending = { side: 'sell', pct: 100, t: ts, reservedSpend: 0n };
+    if (shouldExitPosition(state, closeNum, vol, ret8, ret12)) {
+      state.pending = { side: 'sell', pct: 100, t: ts, reservedSpend: 0n, sellQty: state.qty };
       return { action: 'sell', pct: 100 };
     }
     return HOLD;
   }
 
-  // Check portfolio drawdown guard before opening new positions
+  // Portfolio drawdown state (handled inside selectBuyPct without permanent deadlock)
   const currentDd = peakEquity > 0n ? Number(peakEquity - equity) / Number(peakEquity) : 0;
-  if (currentDd > 0.03) {
-    return HOLD;
-  }
 
   // Entry logic: fee-aware multi-horizon trend & breakout (clears 0.6% round-trip fee hurdle)
   const availableBtc = btcBalance - reservedBtc();
@@ -317,7 +344,7 @@ function decide(line: string): object {
     return HOLD;
   }
 
-  const buyPct = selectBuyPct(state, vol, ret1, ret4, ret12, ret24);
+  const buyPct = selectBuyPct(state, vol, er16, ret1, ret4, ret12, ret24, currentDd);
 
   if (buyPct >= 20) {
     // Clamp buyPct to available BTC
@@ -326,7 +353,7 @@ function decide(line: string): object {
     if (finalPct >= 20) {
       const spend = (equity * BigInt(finalPct)) / 100n;
       if (spend <= availableBtc && spend > 0n) {
-        state.pending = { side: 'buy', pct: finalPct, t: ts, reservedSpend: spend };
+        state.pending = { side: 'buy', pct: finalPct, t: ts, reservedSpend: spend, sellQty: 0n };
         return { action: 'buy', pct: finalPct };
       }
     }
