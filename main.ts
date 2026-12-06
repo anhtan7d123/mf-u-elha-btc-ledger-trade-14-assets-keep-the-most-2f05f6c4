@@ -240,9 +240,9 @@ function selectBuyPct(
   ret24: number,
 ): number {
   const uptrend = state.emaFast > state.emaSlow * 1.002 && state.candles[state.candles.length - 1].close > state.emaFast;
-  const strongMomentum = ret12 > 0.010 && ret24 > 0.012 && ret4 > 0.002;
+  const strongMomentum = ret12 > 0.012 && ret24 > 0.014 && ret4 > 0.002;
   const notOverextended = ret1 < 0.015;
-  const cooledDown = stepIndex - state.lastExitStep >= 2;
+  const cooledDown = stepIndex - state.lastExitStep >= 4;
 
   if (cooledDown && uptrend && strongMomentum && notOverextended) {
     // Size 25-35% based on inverse volatility
